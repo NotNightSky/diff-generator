@@ -44,6 +44,18 @@ def parse_pr_numbers(raw: str) -> list[int]:
     return numbers
 
 
+def parse_tag_list(raw: str) -> list[str]:
+    tags: list[str] = []
+    seen: set[str] = set()
+    for token in re.split(r"[,\n]+", raw):
+        tag = token.strip()
+        key = tag.casefold()
+        if tag and key not in seen:
+            seen.add(key)
+            tags.append(tag)
+    return tags
+
+
 def format_details(diff: str) -> str:
     cleaned = diff.replace("\r\n", "\n").rstrip("\n")
     body = f"{cleaned}\n" if cleaned else ""
@@ -75,6 +87,98 @@ class PipelineError(Exception):
     pass
 
 
+def _github_repo_slugs(repo: Path) -> list[str]:
+    result = subprocess.run(
+        ["git", "remote"],
+        cwd=str(repo),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return []
+    names = result.stdout.split()
+    ordered = [name for name in ("upstream", "origin") if name in names]
+    ordered += [name for name in names if name not in ordered]
+    slugs: list[str] = []
+    for name in ordered:
+        url_result = subprocess.run(
+            ["git", "remote", "get-url", name],
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if url_result.returncode != 0:
+            continue
+        match = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", url_result.stdout.strip())
+        if match and match.group(1) not in slugs:
+            slugs.append(match.group(1))
+    return slugs
+
+
+def fetch_pr_list(repo_path: Path, state: str = "open", limit: int = 500) -> list[dict[str, Any]]:
+    repo = repo_path.expanduser().resolve()
+    if not repo.is_dir():
+        raise PipelineError(f"Repository directory does not exist: {repo}")
+    if shutil.which("gh") is None:
+        raise PipelineError("gh CLI was not found on PATH")
+    if shutil.which("git") is None:
+        raise PipelineError("git was not found on PATH")
+    cmd = [
+        "gh",
+        "pr",
+        "list",
+        "--state",
+        state,
+        "--limit",
+        str(limit),
+        "--json",
+        "number,title,headRefName,baseRefName,author,isDraft,state,labels",
+    ]
+
+    def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            args,
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    result = run(cmd)
+    if result.returncode != 0:
+        for slug in _github_repo_slugs(repo):
+            retry = run([*cmd, "-R", slug])
+            if retry.returncode == 0:
+                result = retry
+                break
+            result = retry
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        detail = "\n".join(detail.splitlines()[-8:])
+        message = f"gh pr list failed (exit {result.returncode})"
+        if detail:
+            message += f":\n{detail}"
+        raise PipelineError(message)
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise PipelineError("Could not parse gh pr list output") from exc
+    if not isinstance(data, list):
+        raise PipelineError("Unexpected gh pr list output")
+    return [item for item in data if isinstance(item, dict)]
+
+
 class Runner:
     def __init__(
         self,
@@ -86,6 +190,8 @@ class Runner:
         force_checkout: bool,
         decompile_base: bool,
         base_override: str | None,
+        auto_comment: bool = False,
+        auto_remove_tags: list[str] | None = None,
     ) -> None:
         self.repo = repo
         self.emit = emit
@@ -94,6 +200,8 @@ class Runner:
         self.force_checkout = force_checkout
         self.decompile_base = decompile_base
         self.base_override = base_override
+        self.auto_comment = auto_comment
+        self.auto_remove_tags = list(auto_remove_tags or [])
         self.current_proc: subprocess.Popen[str] | None = None
         self.base_done: set[tuple[str, str]] = set()
         self.gradle: list[str] = []
@@ -198,22 +306,26 @@ class Runner:
         cwd: Path | None = None,
         check: bool = True,
         respect_cancel: bool = True,
+        input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if respect_cancel:
             self._check_cancel()
         cmd = [str(arg) for arg in args]
+        run_kwargs: dict[str, Any] = {
+            "cwd": str(cwd or self.repo),
+            "env": self._env(),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if input_text is None:
+            run_kwargs["stdin"] = subprocess.DEVNULL
+        else:
+            run_kwargs["input"] = input_text
         try:
-            result = subprocess.run(
-                cmd,
-                cwd=str(cwd or self.repo),
-                env=self._env(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            result = subprocess.run(cmd, **run_kwargs)
         except FileNotFoundError as exc:
             raise PipelineError(f"Command not found: {cmd[0]}") from exc
         if respect_cancel:
@@ -377,7 +489,7 @@ class Runner:
             "view",
             str(pr),
             "--json",
-            "number,title,baseRefName,headRefName,state",
+            "number,title,baseRefName,headRefName,state,labels",
         ]
         if self.gh_repo:
             cmd += ["-R", self.gh_repo]
@@ -417,6 +529,90 @@ class Runner:
             "base": base,
             "head": str(meta.get("headRefName") or ""),
         }
+
+    def fetch_pr_labels(self, pr: int) -> list[str]:
+        self._check_cancel()
+        view = self._gh_pr_view(pr)
+        try:
+            meta = json.loads(view.stdout)
+        except json.JSONDecodeError as exc:
+            raise PipelineError(f"Could not parse gh pr view output for PR #{pr}") from exc
+        labels = meta.get("labels") or []
+        names: list[str] = []
+        if isinstance(labels, list):
+            for label in labels:
+                if isinstance(label, dict):
+                    name = str(label.get("name") or "")
+                else:
+                    name = str(label)
+                if name:
+                    names.append(name)
+        return names
+
+    def remove_pr_tags(self, pr: int, tags: list[str]) -> list[str]:
+        if not tags:
+            return []
+        existing = {name.casefold(): name for name in self.fetch_pr_labels(pr)}
+        present: list[str] = []
+        seen: set[str] = set()
+        for tag in tags:
+            key = tag.casefold()
+            actual = existing.get(key)
+            if actual is not None and key not in seen:
+                present.append(actual)
+                seen.add(key)
+        if not present:
+            self.log(f"No matching tags to remove from PR #{pr} (wanted: {', '.join(tags)})")
+            return []
+        cmd = ["gh", "pr", "edit", str(pr)]
+        for tag in present:
+            cmd += ["--remove-label", tag]
+        if self.gh_repo:
+            cmd += ["-R", self.gh_repo]
+        self.log("$ " + shlex.join(cmd))
+        result = self.run_capture(cmd, check=False)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            detail = "\n".join(detail.splitlines()[-12:])
+            message = f"gh pr edit {pr} --remove-label failed (exit {result.returncode})"
+            if detail:
+                message += f":\n{detail}"
+            raise PipelineError(message)
+        for tag in present:
+            self.log(f"Removed tag '{tag}' from PR #{pr}")
+        return present
+
+    def post_comment(self, pr: int, body: str) -> str:
+        base_cmd = ["gh", "pr", "comment", str(pr), "--body-file", "-"]
+        if self.gh_repo:
+            base_cmd += ["-R", self.gh_repo]
+        attempts: list[list[str]] = [base_cmd]
+        if not self.gh_repo:
+            for remote in self._remotes():
+                slug = self._remote_repo_slug(remote)
+                if slug:
+                    attempts.append([*base_cmd, "-R", slug])
+        result: subprocess.CompletedProcess[str] | None = None
+        for index, cmd in enumerate(attempts):
+            self.log("$ " + shlex.join(cmd))
+            result = self.run_capture(cmd, check=False, input_text=body)
+            if result.returncode == 0:
+                if index > 0 and "-R" in cmd:
+                    self.gh_repo = cmd[-1]
+                    self.log(f"Using GitHub repository {self.gh_repo}")
+                break
+        if result is None:
+            raise PipelineError(f"No way to comment on PR #{pr}")
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            detail = "\n".join(detail.splitlines()[-12:])
+            message = f"gh pr comment {pr} failed (exit {result.returncode})"
+            if detail:
+                message += f":\n{detail}"
+            raise PipelineError(message)
+        url = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+        self.log(f"Commented on PR #{pr}" + (f": {url}" if url else ""))
+        return url
 
     def generate_pr(self, pr: int) -> dict[str, Any]:
         meta = self.fetch_pr_meta(pr)
@@ -500,7 +696,7 @@ class Runner:
                 message += f":\n{detail}"
             raise PipelineError(message)
         diff = diff_result.stdout
-        return {
+        result: dict[str, Any] = {
             "pr": pr,
             "title": title,
             "base": base,
@@ -511,6 +707,269 @@ class Runner:
             "diff": diff,
             "markdown": format_details(diff),
         }
+        if self.auto_comment:
+            try:
+                result["comment_url"] = self.post_comment(pr, result["markdown"])
+                result["commented"] = True
+            except Cancelled:
+                raise
+            except Exception as exc:
+                result["comment_error"] = str(exc)
+                self.log(f"Failed to comment on PR #{pr}: {exc}")
+        if self.auto_remove_tags:
+            if result.get("comment_error"):
+                self.log(f"Skipping tag removal for PR #{pr} because commenting failed")
+            else:
+                try:
+                    result["removed_tags"] = self.remove_pr_tags(pr, self.auto_remove_tags)
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    result["tag_remove_error"] = str(exc)
+                    self.log(f"Failed to remove tags from PR #{pr}: {exc}")
+        return result
+
+
+class PrSelectDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Misc, prs: list[dict[str, Any]], on_add) -> None:
+        super().__init__(parent)
+        self.title("Load PRs from GitHub")
+        self.geometry("1040x620")
+        self.minsize(720, 450)
+        self.transient(parent)
+        self.grab_set()
+        self.on_add = on_add
+        self.prs = sorted(
+            (pr for pr in prs if pr.get("number") is not None),
+            key=lambda pr: int(pr.get("number", 0)),
+            reverse=True,
+        )
+        self.filter_var = tk.StringVar()
+        self.info_var = tk.StringVar()
+        self.tag_mode_var = tk.StringVar(value="all selected tags")
+        self.tag_vars: dict[str, tk.BooleanVar] = {}
+        self.tag_names = sorted(
+            {name for pr in self.prs for name in self._pr_label_names(pr)},
+            key=str.casefold,
+        )
+        self._build_ui()
+        self._populate()
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+    @staticmethod
+    def _author_login(value: Any) -> str:
+        if isinstance(value, dict):
+            return str(value.get("login") or value.get("name") or "")
+        return str(value or "")
+
+    @staticmethod
+    def _pr_label_names(pr: dict[str, Any]) -> list[str]:
+        labels = pr.get("labels") or []
+        if not isinstance(labels, list):
+            return []
+        names: list[str] = []
+        for label in labels:
+            if isinstance(label, dict):
+                name = str(label.get("name") or "")
+            else:
+                name = str(label)
+            if name:
+                names.append(name)
+        return names
+
+    def _build_ui(self) -> None:
+        container = ttk.Frame(self, padding=10)
+        container.pack(fill="both", expand=True)
+
+        filter_frame = ttk.Frame(container)
+        filter_frame.pack(fill="x", pady=(0, 8))
+        ttk.Label(filter_frame, text="Filter:").pack(side="left")
+        filter_entry = ttk.Entry(filter_frame, textvariable=self.filter_var)
+        filter_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        filter_entry.focus_set()
+        self.filter_var.trace_add("write", lambda *_args: self._populate())
+
+        tags_frame = ttk.Frame(container)
+        tags_frame.pack(fill="x", pady=(0, 8))
+        if self.tag_names:
+            mode_frame = ttk.Frame(tags_frame)
+            mode_frame.pack(side="right", anchor="n")
+            ttk.Label(mode_frame, text="Match:").pack(side="left")
+            tag_mode = ttk.Combobox(
+                mode_frame,
+                textvariable=self.tag_mode_var,
+                values=("all selected tags", "any selected tag"),
+                state="readonly",
+                width=17,
+            )
+            tag_mode.pack(side="left", padx=(4, 0))
+            tag_mode.bind("<<ComboboxSelected>>", lambda _event: self._populate())
+            ttk.Button(mode_frame, text="Clear tags", command=self._clear_tags).pack(
+                side="left", padx=(6, 0)
+            )
+            ttk.Label(tags_frame, text="Tags:").pack(side="left", anchor="n", padx=(0, 8))
+            checks_frame = ttk.Frame(tags_frame)
+            checks_frame.pack(side="left", fill="x", expand=True)
+            columns = 4
+            for column in range(columns):
+                checks_frame.columnconfigure(column, weight=1)
+            for index, name in enumerate(self.tag_names):
+                var = tk.BooleanVar(value=False)
+                self.tag_vars[name] = var
+                ttk.Checkbutton(
+                    checks_frame,
+                    text=name,
+                    variable=var,
+                    command=self._populate,
+                ).grid(
+                    row=index // columns,
+                    column=index % columns,
+                    sticky="w",
+                    padx=(0, 10),
+                    pady=1,
+                )
+        else:
+            ttk.Label(tags_frame, text="Tags: none on loaded PRs", foreground="#57606a").pack(
+                side="left"
+            )
+
+        tree_frame = ttk.Frame(container)
+        tree_frame.pack(fill="both", expand=True)
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+        columns = ("number", "title", "tags", "author", "head", "base", "draft")
+        self.tree = ttk.Treeview(
+            tree_frame,
+            columns=columns,
+            show="headings",
+            selectmode="extended",
+        )
+        headings = {
+            "number": "#",
+            "title": "Title",
+            "tags": "Tags",
+            "author": "Author",
+            "head": "Branch",
+            "base": "Base",
+            "draft": "Draft",
+        }
+        widths = {
+            "number": 60,
+            "title": 300,
+            "tags": 160,
+            "author": 130,
+            "head": 200,
+            "base": 70,
+            "draft": 50,
+        }
+        for column in columns:
+            self.tree.heading(column, text=headings[column])
+            self.tree.column(
+                column,
+                width=widths[column],
+                minwidth=50,
+                anchor="center" if column in ("number", "draft") else "w",
+                stretch=column == "title",
+            )
+        y_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=y_scroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.bind("<<TreeviewSelect>>", lambda _event: self._update_info())
+        self.tree.bind("<Double-1>", self._on_double_click)
+
+        bottom = ttk.Frame(container)
+        bottom.pack(fill="x", pady=(8, 0))
+        ttk.Button(bottom, text="Select all", command=self._select_all_visible).pack(side="left")
+        ttk.Button(bottom, text="Clear", command=self._clear_selection).pack(side="left", padx=(6, 0))
+        ttk.Label(bottom, textvariable=self.info_var, foreground="#57606a").pack(side="left", padx=(12, 0))
+        ttk.Button(bottom, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bottom, text="Add selected", command=self._add_selected).pack(side="right", padx=(0, 6))
+
+    def _visible_prs(self) -> list[dict[str, Any]]:
+        query = self.filter_var.get().strip().lower()
+        selected_tags = {name for name, var in self.tag_vars.items() if var.get()}
+        match_all = self.tag_mode_var.get() == "all selected tags"
+        visible: list[dict[str, Any]] = []
+        for pr in self.prs:
+            label_names = self._pr_label_names(pr)
+            haystack = " ".join(
+                [
+                    str(pr.get("number", "")),
+                    str(pr.get("title") or ""),
+                    self._author_login(pr.get("author")),
+                    str(pr.get("headRefName") or ""),
+                    str(pr.get("baseRefName") or ""),
+                    *label_names,
+                ]
+            ).lower()
+            if query and query not in haystack:
+                continue
+            if selected_tags:
+                names = set(label_names)
+                if match_all and not selected_tags.issubset(names):
+                    continue
+                if not match_all and not selected_tags.intersection(names):
+                    continue
+            visible.append(pr)
+        return visible
+
+    def _clear_tags(self) -> None:
+        for var in self.tag_vars.values():
+            var.set(False)
+        self._populate()
+
+    def _populate(self) -> None:
+        selected = set(self.tree.selection())
+        self.tree.delete(*self.tree.get_children())
+        for pr in self._visible_prs():
+            number = int(pr.get("number", 0))
+            iid = str(number)
+            self.tree.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    f"#{number}",
+                    str(pr.get("title") or ""),
+                    ", ".join(self._pr_label_names(pr)),
+                    self._author_login(pr.get("author")),
+                    str(pr.get("headRefName") or ""),
+                    str(pr.get("baseRefName") or ""),
+                    "yes" if pr.get("isDraft") else "",
+                ),
+            )
+            if iid in selected:
+                self.tree.selection_add(iid)
+        self._update_info()
+
+    def _update_info(self) -> None:
+        visible = len(self.tree.get_children())
+        selected = len(self.tree.selection())
+        self.info_var.set(f"{visible} of {len(self.prs)} PRs — {selected} selected")
+
+    def _select_all_visible(self) -> None:
+        self.tree.selection_set(self.tree.get_children())
+        self._update_info()
+
+    def _clear_selection(self) -> None:
+        self.tree.selection_remove(self.tree.selection())
+        self._update_info()
+
+    def _on_double_click(self, event: tk.Event) -> None:
+        item = self.tree.identify_row(event.y)
+        if item:
+            self.tree.selection_set(item)
+            self._add_selected()
+
+    def _add_selected(self) -> None:
+        numbers = sorted((int(iid) for iid in self.tree.selection()))
+        if not numbers:
+            messagebox.showinfo("No selection", "Select at least one PR.", parent=self)
+            return
+        self.on_add(numbers)
+        self.destroy()
 
 
 class DiffApp:
@@ -524,6 +983,8 @@ class DiffApp:
         self.worker: threading.Thread | None = None
         self.worker_kind: str | None = None
         self.runner: Runner | None = None
+        self.loading_prs = False
+        self.pre_load_status = "Ready"
         self.tabs: dict[int, dict[str, Any]] = {}
         self.placeholder_tab: tk.Widget | None = None
         self._build_ui()
@@ -548,6 +1009,9 @@ class DiffApp:
         self.rebase_var = tk.BooleanVar(value=True)
         self.force_var = tk.BooleanVar(value=True)
         self.decompile_base_var = tk.BooleanVar(value=True)
+        self.auto_comment_var = tk.BooleanVar(value=False)
+        self.auto_remove_tags_var = tk.BooleanVar(value=False)
+        self.auto_remove_tags_text_var = tk.StringVar(value="needs diff")
         self.action_status_var = tk.StringVar(value="Ready")
 
         ttk.Label(controls, text="Repository:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
@@ -558,9 +1022,15 @@ class DiffApp:
 
         ttk.Label(controls, text="PR numbers:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
         ttk.Entry(controls, textvariable=self.pr_var).grid(row=1, column=1, sticky="ew", pady=3)
-        ttk.Label(controls, text="e.g. 11, 16, 47, 104 (or PR URLs)", foreground="#57606a").grid(
+        ttk.Label(controls, text="e.g. 11, 16, 47, 104", foreground="#57606a").grid(
             row=1, column=2, sticky="w", padx=(8, 0), pady=3
         )
+        self.load_prs_btn = ttk.Button(
+            controls,
+            text="Load PRs from GitHub...",
+            command=self._on_load_prs,
+        )
+        self.load_prs_btn.grid(row=1, column=3, sticky="w", padx=(8, 0), pady=3)
 
         ttk.Label(controls, text="Base override:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
         ttk.Entry(controls, textvariable=self.base_var).grid(row=2, column=1, sticky="ew", pady=3)
@@ -587,6 +1057,24 @@ class DiffApp:
             text="Decompile base branch (uncheck to reuse existing build/vineflower/<base> output)",
             variable=self.decompile_base_var,
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(
+            checks,
+            text="Auto-comment generated markdown on each PR",
+            variable=self.auto_comment_var,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(
+            checks,
+            text="Auto-remove PR tag(s) after successful generation:",
+            variable=self.auto_remove_tags_var,
+        ).grid(row=3, column=0, sticky="w", pady=(2, 0))
+        ttk.Entry(checks, textvariable=self.auto_remove_tags_text_var).grid(
+            row=3, column=1, sticky="ew", padx=(8, 0), pady=(2, 0)
+        )
+        ttk.Label(
+            checks,
+            text="Comma-separated labels; skipped when auto-comment fails.",
+            foreground="#57606a",
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(1, 0))
 
         actions = ttk.Frame(controls)
         actions.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
@@ -631,6 +1119,10 @@ class DiffApp:
             "  3. Run ./gradlew check on the PR branch (fails the PR run if check fails)\n"
             "  4. Diff build/vineflower/<base> against build/vineflower/<pr-branch>\n"
             "  5. Produce a copy-ready <details> markdown block for the diff\n\n"
+            "Enable 'Auto-comment generated markdown on each PR' to post the markdown to each PR "
+            "with gh pr comment after generation.\n"
+            "Enable 'Auto-remove PR tag(s) after successful generation' to remove comma-separated "
+            "labels from each PR after generation; it is skipped if auto-comment fails.\n"
             "Uncheck 'Decompile base branch' to reuse existing build/vineflower/<base> output instead.\n\n"
             "First-time setup in the repository: ./gradlew prepareMcsrc"
         )
@@ -767,12 +1259,70 @@ class DiffApp:
             self.notebook.select(0)
 
     def _set_running_state(self, running: bool) -> None:
-        self.generate_btn.configure(state="disabled" if running else "normal")
-        self.update_base_btn.configure(state="disabled" if running else "normal")
+        self.generate_btn.configure(state="disabled" if running or self.loading_prs else "normal")
+        self.update_base_btn.configure(state="disabled" if running or self.loading_prs else "normal")
         self.cancel_btn.configure(state="normal" if running else "disabled")
+        self.load_prs_btn.configure(state="disabled" if running or self.loading_prs else "normal")
+
+    def _on_load_prs(self) -> None:
+        if self.loading_prs or (self.worker is not None and self.worker.is_alive()):
+            return
+        repo_text = self.repo_var.get().strip()
+        if not repo_text:
+            messagebox.showerror(
+                "Missing repository",
+                "Enter the path to your local annotater clone.",
+                parent=self.root,
+            )
+            return
+        self.loading_prs = True
+        self.pre_load_status = self.action_status_var.get()
+        self.action_status_var.set("Loading PRs...")
+        self._set_running_state(False)
+        self.load_worker = threading.Thread(
+            target=self._load_prs_worker,
+            args=(Path(repo_text),),
+            daemon=True,
+        )
+        self.load_worker.start()
+
+    def _load_prs_worker(self, repo: Path) -> None:
+        try:
+            prs = fetch_pr_list(repo)
+        except Exception as exc:
+            self.queue.put(("pr_list_error", str(exc)))
+        else:
+            self.queue.put(("pr_list", prs))
+
+    def _on_pr_list_loaded(self, prs: list[dict[str, Any]]) -> None:
+        self.loading_prs = False
+        self.action_status_var.set(self.pre_load_status)
+        self._set_running_state(False)
+        if not prs:
+            messagebox.showinfo("No PRs found", "No open pull requests were found.", parent=self.root)
+            return
+        PrSelectDialog(self.root, prs, self._add_pr_numbers)
+
+    def _on_pr_list_error(self, error: str) -> None:
+        self.loading_prs = False
+        self.action_status_var.set(self.pre_load_status)
+        self._set_running_state(False)
+        messagebox.showerror("Could not load PRs", error, parent=self.root)
+
+    def _add_pr_numbers(self, numbers: list[int]) -> None:
+        existing: list[int] = []
+        raw = self.pr_var.get().strip()
+        if raw:
+            try:
+                existing = parse_pr_numbers(raw)
+            except ValueError:
+                existing = []
+        merged = existing + [number for number in numbers if number not in existing]
+        self.pr_var.set(", ".join(str(number) for number in merged))
+        self._append_log("Added PR(s): " + ", ".join(f"#{number}" for number in numbers))
 
     def _on_generate(self) -> None:
-        if self.worker is not None and self.worker.is_alive():
+        if self.loading_prs or (self.worker is not None and self.worker.is_alive()):
             return
         repo_text = self.repo_var.get().strip()
         if not repo_text:
@@ -790,11 +1340,25 @@ class DiffApp:
         if not prs:
             messagebox.showerror("Invalid PR list", "Enter at least one PR number.", parent=self.root)
             return
+        auto_remove_tags = (
+            parse_tag_list(self.auto_remove_tags_text_var.get())
+            if self.auto_remove_tags_var.get()
+            else []
+        )
+        if self.auto_remove_tags_var.get() and not auto_remove_tags:
+            messagebox.showerror(
+                "Missing tags",
+                "Enter at least one PR tag to remove, or uncheck auto-remove.",
+                parent=self.root,
+            )
+            return
         options = {
             "rebase": self.rebase_var.get(),
             "force_checkout": self.force_var.get(),
             "decompile_base": self.decompile_base_var.get(),
             "base_override": self.base_var.get().strip() or None,
+            "auto_comment": self.auto_comment_var.get(),
+            "auto_remove_tags": auto_remove_tags,
         }
         self._reset_results(prs)
         self.cancel_event = threading.Event()
@@ -810,7 +1374,7 @@ class DiffApp:
         self.worker.start()
 
     def _on_update_base(self) -> None:
-        if self.worker is not None and self.worker.is_alive():
+        if self.loading_prs or (self.worker is not None and self.worker.is_alive()):
             return
         repo_text = self.repo_var.get().strip()
         if not repo_text:
@@ -861,6 +1425,8 @@ class DiffApp:
             force_checkout=False,
             decompile_base=False,
             base_override=base_override,
+            auto_comment=False,
+            auto_remove_tags=[],
         )
         self.runner = runner
         fatal: str | None = None
@@ -955,6 +1521,10 @@ class DiffApp:
         elif kind == "done":
             _, fatal = message
             self._on_worker_done(fatal)
+        elif kind == "pr_list":
+            self._on_pr_list_loaded(message[1])
+        elif kind == "pr_list_error":
+            self._on_pr_list_error(message[1])
 
     def _show_result(self, pr: int, result: dict[str, Any]) -> None:
         widgets = self.tabs.get(pr)
@@ -965,11 +1535,28 @@ class DiffApp:
         files, additions, deletions = diff_summary(diff)
         if diff:
             file_word = "file" if files == 1 else "files"
-            self._set_status(pr, f"Done — {files} {file_word} changed, +{additions} / -{deletions}", "ok")
+            text = f"Done — {files} {file_word} changed, +{additions} / -{deletions}"
+            state = "ok"
             widgets["copy_diff"].configure(state="normal")
             widgets["save_diff"].configure(state="normal")
         else:
-            self._set_status(pr, "Done — no decompiled differences", "nodiff")
+            text = "Done — no decompiled differences"
+            state = "nodiff"
+        if result.get("comment_error"):
+            text += " — comment failed"
+            state = "error"
+        elif result.get("commented"):
+            text += " — commented"
+        if result.get("tag_remove_error"):
+            text += " — tag removal failed"
+            state = "error"
+        elif "removed_tags" in result:
+            removed_tags = [str(tag) for tag in result.get("removed_tags") or []]
+            if removed_tags:
+                text += " — removed tags: " + ", ".join(removed_tags)
+            else:
+                text += " — no matching tags"
+        self._set_status(pr, text, state)
         widgets["copy_md"].configure(state="normal")
         self._set_text(pr, result["markdown"])
 
