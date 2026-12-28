@@ -188,7 +188,6 @@ class Runner:
         *,
         rebase: bool,
         force_checkout: bool,
-        decompile_base: bool,
         base_override: str | None,
         auto_comment: bool = False,
         auto_remove_tags: list[str] | None = None,
@@ -198,12 +197,10 @@ class Runner:
         self.cancel_event = cancel_event
         self.rebase = rebase
         self.force_checkout = force_checkout
-        self.decompile_base = decompile_base
         self.base_override = base_override
         self.auto_comment = auto_comment
         self.auto_remove_tags = list(auto_remove_tags or [])
         self.current_proc: subprocess.Popen[str] | None = None
-        self.base_done: set[tuple[str, str]] = set()
         self.gradle: list[str] = []
         self.gh_repo: str | None = None
 
@@ -440,12 +437,26 @@ class Runner:
                 raise PipelineError(f"Could not create base branch '{base}' from '{chosen}'")
         return self.git("rev-parse", "HEAD").stdout.strip()
 
-    def update_base_branches(self, bases: list[str]) -> None:
+    def _local_commit(self, branch: str) -> str | None:
+        result = self.git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
+        commit = result.stdout.strip()
+        return commit or None
+
+    def update_base_branches(self, bases: list[str]) -> list[str]:
+        updated: list[str] = []
         for base in bases:
             self._check_cancel()
+            before = self._local_commit(base)
             fetched_remote = self._fetch_base(base)
             commit = self._checkout_base(base, fetched_remote)
             self.log(f"Base branch '{base}' is at {commit[:8]}")
+            if before != commit:
+                self.log(f"Base branch '{base}' changed; decompiling")
+                self.decompile_base_branch(base)
+                updated.append(base)
+            else:
+                self.log(f"Base branch '{base}' is unchanged; skipping decompile")
+        return updated
 
     def sync_base(self, base: str) -> str:
         return self._checkout_base(base)
@@ -459,16 +470,13 @@ class Runner:
                 message += f":\n{tail}"
             raise PipelineError(message)
 
-    def ensure_base_decompiled(self, base: str, commit: str) -> Path:
+    def decompile_base_branch(self, base: str) -> Path:
+        self._check_cancel()
         rel = Path("build") / "vineflower" / base
-        key = (base, commit)
-        directory = self.repo / rel
-        if key not in self.base_done or not directory.is_dir():
-            self.log(f"Decompiling base branch '{base}' at {commit[:8]}")
-            self.run_gradle()
-            if not directory.is_dir():
-                raise PipelineError(f"Expected decompiled output at {rel} but it does not exist")
-            self.base_done.add(key)
+        self.log(f"Decompiling base branch '{base}'")
+        self.run_gradle()
+        if not (self.repo / rel).is_dir():
+            raise PipelineError(f"Expected decompiled output at {rel} but it does not exist")
         return rel
 
     def ensure_base_output(self, base: str) -> Path:
@@ -476,10 +484,9 @@ class Runner:
         if not (self.repo / rel).is_dir():
             raise PipelineError(
                 f"Base branch decompiled output not found at {rel}. "
-                f"Run ./gradlew {GRADLE_TASK} on base branch '{base}' first, "
-                "or enable 'Decompile base branch'."
+                "Use 'Decompile base branch' or 'Update base branch' first."
             )
-        self.log(f"Skipping base decompile; using existing output at {rel}")
+        self.log(f"Using existing base decompiled output at {rel}")
         return rel
 
     def _gh_pr_view(self, pr: int) -> subprocess.CompletedProcess[str]:
@@ -621,11 +628,8 @@ class Runner:
         head = meta["head"]
         self.emit(("meta", pr, title, base, head))
 
-        base_commit = self.sync_base(base)
-        if self.decompile_base:
-            base_rel = self.ensure_base_decompiled(base, base_commit)
-        else:
-            base_rel = self.ensure_base_output(base)
+        self.sync_base(base)
+        base_rel = self.ensure_base_output(base)
 
         self._check_cancel()
         checkout_cmd = ["gh", "pr", "checkout", str(pr)]
@@ -1008,7 +1012,6 @@ class DiffApp:
         self.base_var = tk.StringVar()
         self.rebase_var = tk.BooleanVar(value=True)
         self.force_var = tk.BooleanVar(value=True)
-        self.decompile_base_var = tk.BooleanVar(value=True)
         self.auto_comment_var = tk.BooleanVar(value=False)
         self.auto_remove_tags_var = tk.BooleanVar(value=False)
         self.auto_remove_tags_text_var = tk.StringVar(value="needs diff")
@@ -1054,27 +1057,22 @@ class DiffApp:
         ).grid(row=0, column=1, sticky="w")
         ttk.Checkbutton(
             checks,
-            text="Decompile base branch (uncheck to reuse existing build/vineflower/<base> output)",
-            variable=self.decompile_base_var,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
-        ttk.Checkbutton(
-            checks,
             text="Auto-comment generated markdown on each PR",
             variable=self.auto_comment_var,
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
         ttk.Checkbutton(
             checks,
             text="Auto-remove PR tag(s) after successful generation:",
             variable=self.auto_remove_tags_var,
-        ).grid(row=3, column=0, sticky="w", pady=(2, 0))
+        ).grid(row=2, column=0, sticky="w", pady=(2, 0))
         ttk.Entry(checks, textvariable=self.auto_remove_tags_text_var).grid(
-            row=3, column=1, sticky="ew", padx=(8, 0), pady=(2, 0)
+            row=2, column=1, sticky="ew", padx=(8, 0), pady=(2, 0)
         )
         ttk.Label(
             checks,
             text="Comma-separated labels; skipped when auto-comment fails.",
             foreground="#57606a",
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(1, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(1, 0))
 
         actions = ttk.Frame(controls)
         actions.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
@@ -1086,6 +1084,12 @@ class DiffApp:
             command=self._on_update_base,
         )
         self.update_base_btn.pack(side="left", padx=(8, 0))
+        self.decompile_base_btn = ttk.Button(
+            actions,
+            text="Decompile base branch",
+            command=self._on_decompile_base,
+        )
+        self.decompile_base_btn.pack(side="left", padx=(8, 0))
         self.cancel_btn = ttk.Button(actions, text="Cancel", command=self._on_cancel, state="disabled")
         self.cancel_btn.pack(side="left", padx=(8, 0))
         ttk.Label(actions, textvariable=self.action_status_var).pack(side="right")
@@ -1111,10 +1115,13 @@ class DiffApp:
         frame = ttk.Frame(self.notebook, padding=16)
         text = (
             "Enter one or more PR numbers and click Generate diffs.\n\n"
-            "Use Update base branch to fetch and fast-forward the base branch(es) first;\n"
-            "generation uses the local base branch without fetching unless it is missing.\n\n"
+            "Base branch output is not decompiled automatically during generation.\n"
+            "Use Update base branch to pull upstream and fast-forward the base branch(es);\n"
+            "if a base branch changed, it is decompiled automatically.\n"
+            "Use Decompile base branch to force-decompile the local base branch(es).\n"
+            "Generation checks out the local base branch without fetching and reuses existing output.\n\n"
             "For each PR the tool will:\n"
-            f"  1. Check out the PR's base branch and run ./gradlew {GRADLE_TASK}\n"
+            "  1. Check out the PR's base branch and reuse build/vineflower/<base> output\n"
             f"  2. Check out the PR branch with gh pr checkout, rebase it onto the base, and run ./gradlew {GRADLE_TASK}\n"
             "  3. Run ./gradlew check on the PR branch (fails the PR run if check fails)\n"
             "  4. Diff build/vineflower/<base> against build/vineflower/<pr-branch>\n"
@@ -1122,8 +1129,7 @@ class DiffApp:
             "Enable 'Auto-comment generated markdown on each PR' to post the markdown to each PR "
             "with gh pr comment after generation.\n"
             "Enable 'Auto-remove PR tag(s) after successful generation' to remove comma-separated "
-            "labels from each PR after generation; it is skipped if auto-comment fails.\n"
-            "Uncheck 'Decompile base branch' to reuse existing build/vineflower/<base> output instead.\n\n"
+            "labels from each PR after generation; it is skipped if auto-comment fails.\n\n"
             "First-time setup in the repository: ./gradlew prepareMcsrc"
         )
         ttk.Label(frame, text=text, justify="left", wraplength=900).pack(anchor="w")
@@ -1261,6 +1267,7 @@ class DiffApp:
     def _set_running_state(self, running: bool) -> None:
         self.generate_btn.configure(state="disabled" if running or self.loading_prs else "normal")
         self.update_base_btn.configure(state="disabled" if running or self.loading_prs else "normal")
+        self.decompile_base_btn.configure(state="disabled" if running or self.loading_prs else "normal")
         self.cancel_btn.configure(state="normal" if running else "disabled")
         self.load_prs_btn.configure(state="disabled" if running or self.loading_prs else "normal")
 
@@ -1355,7 +1362,6 @@ class DiffApp:
         options = {
             "rebase": self.rebase_var.get(),
             "force_checkout": self.force_var.get(),
-            "decompile_base": self.decompile_base_var.get(),
             "base_override": self.base_var.get().strip() or None,
             "auto_comment": self.auto_comment_var.get(),
             "auto_remove_tags": auto_remove_tags,
@@ -1415,6 +1421,64 @@ class DiffApp:
         )
         self.worker.start()
 
+    @staticmethod
+    def _resolve_bases(runner: Runner, prs: list[int], base_override: str | None, emit) -> list[str]:
+        bases: list[str] = []
+        if base_override:
+            bases.append(base_override)
+        else:
+            for pr in prs:
+                meta = runner.fetch_pr_meta(pr)
+                base = meta["base"]
+                emit(("log", f"PR #{pr} targets base branch '{base}'"))
+                if base not in bases:
+                    bases.append(base)
+        if not bases:
+            raise PipelineError("No base branch could be determined")
+        return bases
+
+    def _on_decompile_base(self) -> None:
+        if self.loading_prs or (self.worker is not None and self.worker.is_alive()):
+            return
+        repo_text = self.repo_var.get().strip()
+        if not repo_text:
+            messagebox.showerror(
+                "Missing repository",
+                "Enter the path to your local annotater clone.",
+                parent=self.root,
+            )
+            return
+        raw_prs = self.pr_var.get().strip()
+        try:
+            prs = parse_pr_numbers(raw_prs) if raw_prs else []
+        except ValueError as exc:
+            messagebox.showerror("Invalid PR list", str(exc), parent=self.root)
+            return
+        base_override = self.base_var.get().strip() or None
+        if not base_override and not prs:
+            messagebox.showerror(
+                "Nothing to decompile",
+                "Enter PR numbers or a base branch override first.",
+                parent=self.root,
+            )
+            return
+        self.cancel_event = threading.Event()
+        self.worker_kind = "decompile"
+        self._set_running_state(True)
+        self.action_status_var.set("Decompiling base...")
+        if base_override:
+            self._append_log(f"Decompiling base branch '{base_override}'")
+        else:
+            self._append_log(
+                "Decompiling base branch(es) for PR(s): " + ", ".join(f"#{pr}" for pr in prs)
+            )
+        self.worker = threading.Thread(
+            target=self._decompile_worker_main,
+            args=(Path(repo_text), prs, base_override),
+            daemon=True,
+        )
+        self.worker.start()
+
     def _update_worker_main(self, repo: Path, prs: list[int], base_override: str | None) -> None:
         emit = self.queue.put
         runner = Runner(
@@ -1423,7 +1487,6 @@ class DiffApp:
             self.cancel_event,
             rebase=False,
             force_checkout=False,
-            decompile_base=False,
             base_override=base_override,
             auto_comment=False,
             auto_remove_tags=[],
@@ -1432,19 +1495,37 @@ class DiffApp:
         fatal: str | None = None
         try:
             runner.prepare_repo()
-            bases: list[str] = []
-            if base_override:
-                bases.append(base_override)
-            else:
-                for pr in prs:
-                    meta = runner.fetch_pr_meta(pr)
-                    base = meta["base"]
-                    emit(("log", f"PR #{pr} targets base branch '{base}'"))
-                    if base not in bases:
-                        bases.append(base)
-            if not bases:
-                raise PipelineError("No base branch could be determined")
-            runner.update_base_branches(bases)
+            bases = self._resolve_bases(runner, prs, base_override, emit)
+            updated = runner.update_base_branches(bases)
+            if not updated:
+                emit(("log", "No base branch changes; decompile skipped"))
+        except Cancelled:
+            pass
+        except Exception as exc:
+            fatal = str(exc)
+        finally:
+            emit(("done", fatal))
+
+    def _decompile_worker_main(self, repo: Path, prs: list[int], base_override: str | None) -> None:
+        emit = self.queue.put
+        runner = Runner(
+            repo,
+            emit,
+            self.cancel_event,
+            rebase=False,
+            force_checkout=False,
+            base_override=base_override,
+            auto_comment=False,
+            auto_remove_tags=[],
+        )
+        self.runner = runner
+        fatal: str | None = None
+        try:
+            runner.prepare_repo()
+            bases = self._resolve_bases(runner, prs, base_override, emit)
+            for base in bases:
+                runner.sync_base(base)
+                runner.decompile_base_branch(base)
         except Cancelled:
             pass
         except Exception as exc:
@@ -1573,18 +1654,26 @@ class DiffApp:
         self.worker_kind = None
         if fatal:
             self._append_log(f"Error: {fatal}")
-            title = "Update failed" if kind == "update" else "Run failed"
+            if kind == "update":
+                title = "Update failed"
+            elif kind == "decompile":
+                title = "Decompile failed"
+            else:
+                title = "Run failed"
             messagebox.showerror(title, fatal, parent=self.root)
         cancelled = self.cancel_event.is_set()
-        if kind == "update":
+        if kind in ("update", "decompile"):
             self._set_running_state(False)
             if cancelled:
                 self.action_status_var.set("Cancelled")
             elif fatal:
-                self.action_status_var.set("Update failed")
-            else:
+                self.action_status_var.set("Update failed" if kind == "update" else "Decompile failed")
+            elif kind == "update":
                 self.action_status_var.set("Base updated")
                 self._append_log("Base branch update complete")
+            else:
+                self.action_status_var.set("Base decompiled")
+                self._append_log("Base branch decompile complete")
             return
         for pr, widgets in self.tabs.items():
             state = widgets.get("status_state")
