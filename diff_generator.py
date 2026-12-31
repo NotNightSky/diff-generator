@@ -1161,13 +1161,12 @@ class DiffApp:
         frame = ttk.Frame(self.notebook, padding=16)
         text = (
             "Enter one or more PR numbers and click Generate diffs.\n\n"
-            "Base branch output is not decompiled automatically during generation.\n"
-            "Use Update base branch to pull upstream and fast-forward the base branch(es);\n"
-            "if a base branch changed, it is decompiled automatically.\n"
-            "Use Decompile base branch to force-decompile the local base branch(es).\n"
-            "Generation checks out the local base branch without fetching and reuses existing output.\n\n"
+            "Generation fetches and fast-forwards the base branch(es) first;\n"
+            "if a base branch changed, it is decompiled automatically, otherwise existing output is reused.\n"
+            "Use Update base branch to update and decompile base branches without generating diffs.\n"
+            "Use Decompile base branch to force-decompile the local base branch(es).\n\n"
             "For each PR the tool will:\n"
-            "  1. Check out the PR's base branch and reuse build/vineflower/<base> output\n"
+            "  1. Fetch and fast-forward the PR's base branch, decompiling it if it changed\n"
             f"  2. Check out the PR branch with gh pr checkout, rebase it onto the base, and run ./gradlew {GRADLE_TASK}\n"
             "  3. Run ./gradlew check on the PR branch (fails the PR run if check fails)\n"
             "  4. Diff build/vineflower/<base> against build/vineflower/<pr-branch>\n"
@@ -1588,6 +1587,10 @@ class DiffApp:
         fatal: str | None = None
         try:
             runner.prepare_repo()
+            bases = self._resolve_bases(runner, prs, options.get("base_override"), emit)
+            updated = runner.update_base_branches(bases)
+            if not updated:
+                emit(("log", "No base branch changes; decompile skipped"))
             for pr in prs:
                 if self.cancel_event.is_set():
                     raise Cancelled()
